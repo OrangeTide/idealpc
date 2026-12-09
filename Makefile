@@ -5,11 +5,10 @@ CFLAGS  ?= -std=gnu11 -Wall -Wextra -O2
 LDFLAGS ?=
 PREFIX  ?= $(HOME)/.local
 BINDIR  ?= $(PREFIX)/bin
-MANDIR  ?= $(PREFIX)/share/man
 
 PROG = idealpc
-SRC  = idealpc.c cpu286.c
-HDR  = idealpc.h
+SRC  = idealpc.c machine.c cpu286.c bus.c chipset.c i8042.c cmos.c fdc.c hdc.c hostfs.c uart.c uart_backend.c mouse.c gameport.c parallel.c lptdac.c audiostream.c speaker.c opl2.c adlib.c sb.c sbcard.c conf.c hgc.c cga.c ega.c atiega.c egacard.c vout.c
+HDR  = idealpc.h cpu286.h bus.h chipset.h i8042.h cmos.h fdc.h hdc.h hostfs.h uart.h uart_backend.h mouse.h gameport.h parallel.h lptdac.h audiostream.h speaker.h opl2.h adlib.h sb.h sbcard.h conf.h debug.h hgc.h cga.h ega.h atiega.h egacard.h vout.h font8x8.h
 
 # The version: the release number from version.mk, refined by git when the tree
 # is a checkout. The release commit is tagged v$(IDEALPC_VER) and describes as
@@ -29,106 +28,316 @@ GIT_SUFFIX := $(patsubst v$(IDEALPC_VER)%,%,$(GIT_DESC))
 endif
 VERSION := $(IDEALPC_VER)$(GIT_SUFFIX)
 
-# The version reaches idealpc.c through a generated header, force-included on the
-# shipped builds. FORCE reruns the recipe every build so the stamp tracks the
-# current git state; the cmp guard keeps an unchanged version from touching the
-# header's mtime and cascading into a rebuild. idealpc.c has a fallback #define,
-# so a plain `cc idealpc.c` and the test builds still compile without it.
-VERSION_H = $(OUT)/version.h
+OUT        ?= _out
+BIN         = $(OUT)/$(PROG)
+# The version reaches the program through a generated header, force-included on
+# the build. FORCE reruns the recipe every build so the stamp tracks the current
+# git state; the cmp guard keeps an unchanged version from touching the header's
+# mtime and cascading into a rebuild.
+VERSION_H   = $(OUT)/version.h
 VERSION_INC = -include $(VERSION_H)
 
-# Every build lands in its own directory under OUT, keyed by the target
-# triple, so a native, a static musl, and a cross build never overwrite each
-# other and each stays up to date on its own. TARGET defaults to what the
-# compiler reports (the static mode below sets its own). A `idealpc` symlink at
-# the top level always points at the most recent build, for the scripts and
-# docs that run ./idealpc.
-OUT    ?= _out
-TARGET ?= $(shell $(CC) -dumpmachine)
-OUTBIN  = $(OUT)/$(TARGET)/bin
-# A Windows cross build (make CC=x86_64-w64-mingw32-gcc) gets the .exe suffix.
-# build needs the SDL3 mingw package as well: make idealpc CC=... with
-# SDL_CFLAGS=-I<pkg>/include and SDL_LIBS="-L<pkg>/lib -lSDL3 -lmingw32
-# -mwindows", as the idealpc-windows CI job does.
-EXE     = $(if $(findstring mingw,$(TARGET)),.exe,)
-BIN     = $(OUTBIN)/$(PROG)$(EXE)
-
-# Asked of pkg-config only when the recipe runs (recursive
-# assignment), so a plain make never calls it.
+# SDL3 flags, asked of pkg-config only when a recipe runs (recursive
+# assignment), so a plain make without a build never calls it.
 SDL_CFLAGS = $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL_LIBS   = $(shell pkg-config --libs sdl3 2>/dev/null)
 
-# Static build against musl, handy for dropping the binary onto a server:
-#   make static            (or: make STATIC=1)
-#   make static install    installs that binary
-# Naming `static` among the goals turns the mode on for the whole run, so the
-# other goals on the same line (install, screenshots) see the same binary.
-# The target is named explicitly because musl-gcc reports the host triple.
-ifneq ($(filter static,$(MAKECMDGOALS)),)
-STATIC = 1
-endif
-ifdef STATIC
-CC      = musl-gcc
-TARGET  = $(shell $(CC) -dumpmachine | cut -d- -f1)-linux-musl
-LDFLAGS += -static
-RELEASE = 1
-endif
+.PHONY: all clean install uninstall release-check demohdd bios test sbdostest rtcdostest vrfydostest hltdostest egaromdostest biostest bmovetest pmswtest optromtest posttest kbdtest setuptest errtest dosboottest conformance egarom demos FORCE
 
-ifdef RELEASE
-CFLAGS += -O2 -DNDEBUG
+all: $(BIN)
+
+# Standalone CPU tests: link the core against a flat memory with their own bus
+# stubs, no SDL. Each builds to $(OUT) and runs on `make test`.
+TEST_LOADALL = $(OUT)/loadall
+TEST_OPL2    = $(OUT)/opl2test
+TEST_SB      = $(OUT)/sbtest
+TEST_UART    = $(OUT)/uarttest
+TEST_FDC     = $(OUT)/fdctest
+TEST_CMOS    = $(OUT)/cmostest
+TEST_KBC     = $(OUT)/kbctest
+TEST_DMA     = $(OUT)/dmatest
+TEST_PIT     = $(OUT)/pittest
+TEST_LPT     = $(OUT)/lpttest
+TEST_EGA     = $(OUT)/egatest
+TEST_EGASHOT = $(OUT)/egashot
+TEST_ATI     = $(OUT)/atitest
+TEST_HGC     = $(OUT)/hgctest
+TEST_CGA     = $(OUT)/cgatest
+EGAROM       = $(OUT)/egawonder.rom
+ROMSUM       = $(OUT)/romsum
+SETUPDRV     = $(OUT)/setupdrv
+FONT2BIN     = $(OUT)/font2bin
+FONTBIN      = $(OUT)/font8x8.bin
+FONTBIN14    = $(OUT)/font8x14.bin
+
+test: $(TEST_LOADALL) $(TEST_OPL2) $(TEST_SB) $(TEST_UART) $(TEST_FDC) \
+      $(TEST_CMOS) $(TEST_KBC) $(TEST_DMA) $(TEST_PIT) $(TEST_LPT) $(TEST_EGA) \
+      $(TEST_EGASHOT) $(TEST_ATI) $(TEST_HGC) $(TEST_CGA) \
+      sbdostest rtcdostest vrfydostest hltdostest egaromdostest biostest \
+      bmovetest pmswtest optromtest posttest kbdtest setuptest errtest \
+      dosboottest
+	$(TEST_LOADALL)
+	$(TEST_OPL2)
+	$(TEST_SB)
+	$(TEST_UART)
+	$(TEST_FDC)
+	$(TEST_CMOS)
+	$(TEST_KBC)
+	$(TEST_DMA)
+	$(TEST_PIT)
+	$(TEST_LPT)
+	$(TEST_EGA)
+	$(TEST_EGASHOT) $(OUT)
+	$(TEST_ATI)
+	$(TEST_HGC)
+	$(TEST_CGA)
+
+# DOS-level probes boot a real FreeDOS on idealpc's own clean-room BIOS (the
+# flat $(IDEALBIOS), passed with --bios) and check a result on the 0xE9 channel.
+# Each runner self-guards: it SKIPs (does not fail) when the emulator is not
+# built, or when nasm, mtools, the BIOS, or the floppy are missing, so `make
+# test` still passes on a bare checkout. The floppy lives in a gitignored dir
+# and is not part of the source tree. Override *_DOS_BIOS to boot a different
+# flat BIOS image, or *_DOS_FLOPPY for a different boot disk.
+
+# Sound Blaster probe: assemble tests/sbtest.asm and check for its pass marker.
+SB_DOS_BIOS   ?= $(IDEALBIOS)
+SB_DOS_FLOPPY ?= $(DEMO_FLOPPY)
+
+sbdostest: $(IDEALBIOS)
+	sh tools/run-sbtest.sh "$(BIN)" "$(SB_DOS_BIOS)" "$(SB_DOS_FLOPPY)"
+
+# RTC probe: boot tests/rtctest.asm and check that INT 15h AH=86h (wait) blocks
+# for the interval, which it can only do if the RTC periodic interrupt reaches
+# the BIOS on IRQ8. Self-guards and overrides like sbdostest above.
+RTC_DOS_BIOS   ?= $(IDEALBIOS)
+RTC_DOS_FLOPPY ?= $(DEMO_FLOPPY)
+
+rtcdostest: $(IDEALBIOS)
+	sh tools/run-rtctest.sh "$(BIN)" "$(RTC_DOS_BIOS)" "$(RTC_DOS_FLOPPY)"
+
+# Floppy verify probe: boot tests/vrfytest.asm and check that INT 13h AH=04h
+# (verify sectors) returns success and moves nothing into memory, which it can
+# only do if the BIOS programs a DMA verify transfer and idealpc honours it.
+VRFY_DOS_BIOS   ?= $(IDEALBIOS)
+VRFY_DOS_FLOPPY ?= $(DEMO_FLOPPY)
+
+vrfydostest: $(IDEALBIOS)
+	sh tools/run-vrfytest.sh "$(BIN)" "$(VRFY_DOS_BIOS)" "$(VRFY_DOS_FLOPPY)"
+
+# HLT probe: boot tests/hlttest.asm and check that a halted CPU wakes on a timer
+# IRQ only with interrupts enabled (sti; hlt wakes, cli; hlt stays halted).
+HLT_DOS_BIOS   ?= $(IDEALBIOS)
+HLT_DOS_FLOPPY ?= $(DEMO_FLOPPY)
+
+hltdostest: $(IDEALBIOS)
+	sh tools/run-hlttest.sh "$(BIN)" "$(HLT_DOS_BIOS)" "$(HLT_DOS_FLOPPY)"
+
+# Clean-room EGA option-ROM probe: boot with --ega --ega-rom and check the ROM
+# is detected and its INT 10h services work. Builds the ROM first.
+EGA_DOS_BIOS   ?= $(IDEALBIOS)
+EGA_DOS_FLOPPY ?= $(DEMO_FLOPPY)
+
+egaromdostest: $(IDEALBIOS) $(EGAROM)
+	sh tools/run-egaromtest.sh "$(BIN)" "$(EGA_DOS_BIOS)" \
+	    "$(EGA_DOS_FLOPPY)" "$(EGAROM)"
+
+# Boot idealpc's own system BIOS and check its services on the 0xE9 channel.
+biostest: $(IDEALBIOS)
+	sh tools/run-biostest.sh "$(BIN)" "$(IDEALBIOS)"
+
+# Boot the ideal BIOS and check its INT 15h AH=87h protected-mode block move.
+bmovetest: $(IDEALBIOS)
+	sh tools/run-bmovetest.sh "$(BIN)" "$(IDEALBIOS)"
+
+# Boot the ideal BIOS and check its INT 15h AH=89h switch to protected mode.
+pmswtest: $(IDEALBIOS)
+	sh tools/run-pmswtest.sh "$(BIN)" "$(IDEALBIOS)"
+
+# Boot the ideal BIOS with the EGA option ROM and check the POST scan runs it.
+optromtest: $(IDEALBIOS) $(EGAROM)
+	sh tools/run-optromtest.sh "$(BIN)" "$(IDEALBIOS)" "$(EGAROM)"
+
+# Boot the ideal BIOS and confirm its POST diagnostics run to completion.
+posttest: $(IDEALBIOS)
+	sh tools/run-posttest.sh "$(BIN)" "$(IDEALBIOS)"
+
+# Drive the ideal BIOS in-ROM Setup over a serial pipe and check its menu.
+setuptest: $(IDEALBIOS) $(SETUPDRV)
+	sh tools/run-setuptest.sh "$(BIN)" "$(IDEALBIOS)" "$(SETUPDRV)"
+
+# Boot with a CMOS error recorded and check the POST error summary / F1 prompt.
+errtest: $(IDEALBIOS) $(SETUPDRV)
+	sh tools/run-errtest.sh "$(BIN)" "$(IDEALBIOS)" "$(SETUPDRV)"
+
+# Boot the ideal BIOS and check non-ASCII keys (F1, arrows) reach INT 16h.
+kbdtest: $(IDEALBIOS)
+	sh tools/run-kbdtest.sh "$(BIN)" "$(IDEALBIOS)"
+
+# End-to-end: boot a real DOS on the ideal BIOS and reach a DOS program. Uses
+# the same self-guarding DOS floppy as the split-ROM probes; SKIPs when it (or
+# a tool) is missing. Override DOSBOOT_FLOPPY to point at a different image.
+DOSBOOT_FLOPPY ?= $(DEMO_FLOPPY)
+
+dosboottest: $(IDEALBIOS)
+	sh tools/run-dosboottest.sh "$(BIN)" "$(IDEALBIOS)" "$(DOSBOOT_FLOPPY)"
+
+$(TEST_LOADALL): tests/loadall.c cpu286.c cpu286.h idealpc.h bus.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/loadall.c cpu286.c
+
+$(TEST_OPL2): tests/opl2test.c opl2.c opl2.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/opl2test.c opl2.c -lm
+
+$(TEST_SB): tests/sbtest.c sb.c sb.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/sbtest.c sb.c
+
+$(TEST_UART): tests/uarttest.c uart.c uart_backend.c uart.h uart_backend.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/uarttest.c uart.c uart_backend.c
+
+$(TEST_FDC): tests/fdctest.c fdc.c fdc.h idealpc.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/fdctest.c fdc.c
+
+$(TEST_CMOS): tests/cmostest.c cmos.c cmos.h idealpc.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/cmostest.c cmos.c
+
+$(TEST_KBC): tests/kbctest.c i8042.c i8042.h idealpc.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/kbctest.c i8042.c
+
+$(TEST_DMA): tests/dmatest.c chipset.c chipset.h idealpc.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/dmatest.c chipset.c
+
+$(TEST_PIT): tests/pittest.c chipset.c chipset.h idealpc.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/pittest.c
+
+$(TEST_LPT): tests/lpttest.c parallel.c parallel.h idealpc.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/lpttest.c parallel.c
+
+$(TEST_EGA): tests/egatest.c ega.c ega.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/egatest.c ega.c
+
+$(TEST_EGASHOT): tests/egashot.c ega.c ega.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/egashot.c ega.c -lz
+
+$(TEST_ATI): tests/atitest.c atiega.c atiega.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/atitest.c atiega.c
+
+# The HGC/MDA and CGA renderers are SDL-free (vout is forward-declared); the
+# tests stub the three vout entry points, so no SDL is linked.
+$(TEST_HGC): tests/hgctest.c hgc.c hgc.h vout.h font8x8.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/hgctest.c hgc.c
+
+$(TEST_CGA): tests/cgatest.c cga.c cga.h vout.h font8x8.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/cgatest.c cga.c
+
+# Clean-room EGA option ROM. Built on request (needs nasm), not part of `all`.
+# romsum zeroes the 8-bit option-ROM checksum so the BIOS C000 scan accepts it.
+$(ROMSUM): tools/romsum.c | $(OUT)
+	$(CC) $(CFLAGS) -o $@ tools/romsum.c
+
+# setupdrv drives the in-ROM Setup over a serial pipe for the Setup test.
+$(SETUPDRV): tools/setupdrv.c | $(OUT)
+	$(CC) $(CFLAGS) -o $@ tools/setupdrv.c
+
+$(FONT2BIN): tools/font2bin.c font8x8.h font8x14.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tools/font2bin.c
+
+$(FONTBIN): $(FONT2BIN) | $(OUT)
+	$(FONT2BIN) 8 $@
+
+$(FONTBIN14): $(FONT2BIN) | $(OUT)
+	$(FONT2BIN) 14 $@
+
+$(EGAROM): roms/egawonder.asm $(ROMSUM) $(FONTBIN) $(FONTBIN14) | $(OUT)
+	nasm -f bin -I$(OUT)/ -o $@ roms/egawonder.asm
+	$(ROMSUM) $@
+
+egarom: $(EGAROM)
+
+# idealpc's own clean-room system BIOS (bios/ideal/). Assembled with jwasm
+# (MASM syntax) to a flat 64 KB image mapped at F0000. The build is gated so a
+# host without jwasm still builds the emulator and uses the committed .bin:
+#   WITH_BIOS unset -> build when jwasm is on PATH, else skip with a notice
+#   WITH_BIOS=0     -> always skip (use the committed .bin)
+#   WITH_BIOS=1     -> always build (fail clearly if jwasm is missing)
+JWASM         ?= jwasm
+IDEALBIOS      = bios/ideal/ideal-bios.bin
+IDEALBIOS_SRC  = bios/ideal/bios.asm
+
+# The BIOS 8x8 graphics font (CP437 00h-7Fh at F000:FA6E) is generated from the
+# vendored public-domain unscii-8 glyph dump into a jwasm include. Built with
+# the normal C toolchain, so it is never gated on jwasm.
+UNSCII2FNT     = $(OUT)/unscii2fnt
+FONTINC        = $(OUT)/font8x8.inc
+
+$(UNSCII2FNT): tools/unscii2fnt.c | $(OUT)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(FONTINC): $(UNSCII2FNT) bios/ideal/unscii-8.hex | $(OUT)
+	$(UNSCII2FNT) bios/ideal/unscii-8.hex > $@
+
+ifeq ($(WITH_BIOS),0)
+BUILD_BIOS :=
+else ifeq ($(WITH_BIOS),1)
+BUILD_BIOS := yes
 else
-CFLAGS += -g
+BUILD_BIOS := $(shell command -v $(JWASM) >/dev/null 2>&1 && echo yes)
 endif
 
-# Embedded VT terminal panel (shell / build output in a buffer) is built by
-# default (idealpc.c defines VEDIT_TERM unless opted out). A primitive embedding
-# host that wants none of the PTY/emulator code opts out with
-# `make VEDIT_NO_TERM=1`.
-ifdef VEDIT_NO_TERM
-CFLAGS += -DVEDIT_NO_TERM
-endif
-# The art view (.ans files as a cell grid) is likewise built by default;
-# `make VEDIT_NO_ART=1` drops it. The VT emulator stays as long as either
-# feature is in.
-ifdef VEDIT_NO_ART
-CFLAGS += -DVEDIT_NO_ART
+ifeq ($(BUILD_BIOS),yes)
+$(IDEALBIOS): $(IDEALBIOS_SRC) $(FONTINC) $(ROMSUM)
+	$(JWASM) -bin -I$(OUT) -Fo=$@ $<
+	$(ROMSUM) $@
+else
+$(IDEALBIOS):
+	@echo "bios: jwasm not found; using the committed $(IDEALBIOS)"
 endif
 
-TESTDIR  = tests
-TESTBINS = $(TESTDIR)/test_unit $(TESTDIR)/test_render
-# Tests include idealpc.c as one unit, so they build with the same warnings.
-TESTCFLAGS = -std=gnu11 -Wall -Wextra -g
+bios: $(IDEALBIOS)
 
-# The terminal-buffer tests build idealpc.c with the terminal panel enabled, plus
-# the test-only term_attach() injection point that stands a pipe in for a PTY.
-TERMTESTBIN = $(TESTDIR)/test_term
-TERMTESTCFLAGS = $(TESTCFLAGS) -DVEDIT_TERM -DVEDIT_TEST
+# Graphics demos: self-contained 512-byte boot sectors that drive the EGA
+# Wonder modes through the option ROM. Each is padded to a 1.44 MB floppy image
+# so the BIOS can boot it with no operating system. Built on request (needs
+# nasm). Run one with: sh tools/run-demo.sh ega_bars (see demos/README.md).
+DEMO_NAMES  = ega_bars ega_hires herc_stripes cga_emul
+DEMO_IMGS   = $(DEMO_NAMES:%=$(OUT)/%.img)
 
-# Allocation-failure tests for the terminal code. The linker redirects calloc
-# and realloc to the __wrap_ versions in the test so a case can fail a single
-# allocation and drive the cleanup paths, with no change to idealpc.c.
-TERMFAULTBIN = $(TESTDIR)/test_termfault
-TERMFAULTLDFLAGS = -Wl,--wrap=calloc,--wrap=realloc
+$(OUT)/%.img: demos/%.asm | $(OUT)
+	nasm -f bin -o $@ $<
+	truncate -s 1474560 $@
 
-# The torture/fuzz suite includes idealpc.c directly. A smaller per-search step
-# budget keeps a pathological fuzz pattern from dominating the run time while
-# still exercising the regex abort path.
-TORTURE_CFLAGS = -DRX_STEP_LIMIT=2000000
-TORTURE_ROUNDS ?= 20000
+demos: $(DEMO_IMGS)
 
-# Shared flags for the sanitizer builds of the tests and the torture suite.
-SANCFLAGS = -std=gnu11 -Wall -Wextra -g -O1 -fno-omit-frame-pointer
+# SingleStepTests 80286 conformance runner. The vector corpus is third-party and
+# NOT in this tree; point CORPUS at a directory of .MOO/.MOO.gz files. Needs zlib
+# for the gzipped vectors. Pass extra flags (e.g. -F, -v) in CPUTEST_FLAGS.
+CPUTEST       = $(OUT)/cputest
+CORPUS       ?= REF/SingleStepTests-80286/v1_real_mode
+CPUTEST_FLAGS ?=
 
-.PHONY: all link clean install uninstall test torture asan ubsan cov cov-term \
-    screenshots static idealpcmin wasm web guterm-sync release-check FORCE
+conformance: $(CPUTEST)
+	@if [ ! -d "$(CORPUS)" ]; then \
+	    echo "conformance: corpus not found at $(CORPUS); set CORPUS=<dir>" >&2; \
+	    exit 1; \
+	fi
+	$(CPUTEST) $(CPUTEST_FLAGS) $(CORPUS)
 
-all: $(BIN) link
+$(CPUTEST): tests/cputest.c tests/moo.c tests/moo.h cpu286.c cpu286.h idealpc.h bus.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/cputest.c tests/moo.c cpu286.c -lz
 
-$(BIN): $(SRC) $(HDR) $(VERSION_H) | $(OUTBIN)
-	$(CC) $(CFLAGS) $(VERSION_INC) -o $@ $(SRC) $(LDFLAGS)
+# Demo hard disk image: a bootable 20 MB FreeDOS C: drive, assembled on the
+# host from the demo floppy and the boot blobs in tools/hdd/. No emulator and
+# no interactive install step. Needs mtools. The image lands in the gitignored
+# disks/ directory next to the floppy it is built from.
+DEMO_FLOPPY = disks/demodisk.img
+DEMO_HDD    = disks/demohdd.img
 
-$(OUTBIN):
-	mkdir -p $@
+demohdd: $(DEMO_HDD)
+
+$(DEMO_HDD): tools/mkhdd.sh tools/hdd/mbr.bin tools/hdd/vbr.bin $(DEMO_FLOPPY)
+	sh tools/mkhdd.sh $@ $(DEMO_FLOPPY)
+
+$(BIN): $(SRC) $(HDR) $(VERSION_H) | $(OUT)
+	$(CC) $(CFLAGS) $(SDL_CFLAGS) $(VERSION_INC) -o $@ $(SRC) $(LDFLAGS) $(SDL_LIBS) -lm
 
 $(OUT):
 	mkdir -p $@
@@ -140,224 +349,15 @@ $(VERSION_H): FORCE | $(OUT)
 
 FORCE:
 
-# idealpcmin: a reduced native build for embedding idealpc in a host (such as a
-# MUD) that does not need the full feature set. It keeps the text editor, the
-# vi keys, and search, and drops features a host does not need. The dropped
-# set grows as the VEDIT_NO_* gates are wired.
-VEDITMIN_DEFS = -DVEDIT_NO_TERM -DVEDIT_NO_ART -DVEDIT_NO_TOOLS \
-    -DVEDIT_NO_MAIL -DVEDIT_NO_MOUSE -DVEDIT_NO_XDG -DVEDIT_NO_HEX \
-    -DVEDIT_NO_SWAP -DVEDIT_NO_REFLOW -DVEDIT_NO_DRAW -DVEDIT_NO_THEMES \
-    -DVEDIT_NO_TAGS -DVEDIT_NO_TABLE -DVEDIT_NO_SYNTAX
-MINBIN = $(OUTBIN)/idealpcmin$(EXE)
-
-idealpcmin: $(MINBIN)
-	$(if $(EXE),,ln -sfn $(MINBIN) idealpcmin)
-
-$(MINBIN): $(SRC) $(HDR) $(VERSION_H) | $(OUTBIN)
-	$(CC) $(CFLAGS) $(VERSION_INC) $(VEDITMIN_DEFS) -o $@ $(SRC) $(LDFLAGS)
-
-# Point the top-level symlink at this target's binary. Always rerun, so
-# `make static` and a plain `make` each leave ./idealpc on the build just made.
-link: $(BIN)
-	$(if $(EXE),,ln -sfn $(BIN) $(PROG))
-
-static: all
-
-# A headless CLI idealpc for wasm32-wasi, run under a WASI runtime such as
-# wasmtime: stdin and stdout carry the key bytes and the cell output, and a
-# preopened directory (wasmtime --dir) is the only file system it sees. There
-# is no tty, no processes, and no PTY in the sandbox, so the terminal panel,
-# tools, art, and mail are compiled out. Built on request with `make wasm`:
-#   make wasm
-#   wasmtime run --dir . --env COLUMNS=80 --env LINES=24 \
-#       _out/wasm32-wasi/bin/idealpc.wasm note.txt
-# Defaults target Debian's wasi-libc (headers under /usr, builtins from the
-# clang resource dir). For a wasi-sdk install, override the toolchain vars:
-#   make wasm WASI_CC=$$WASI_SDK/bin/clang \
-#       WASI_INC="--sysroot=$$WASI_SDK/share/wasi-sysroot" \
-#       WASI_LIBDIR=$$WASI_SDK/share/wasi-sysroot/lib/wasm32-wasi
-WASI_CC     ?= clang
-WASI_RESDIR  = $(shell $(WASI_CC) -print-resource-dir)
-WASI_INC    ?= -nostdinc -isystem /usr/include/wasm32-wasi \
-               -isystem $(WASI_RESDIR)/include
-WASI_LIBDIR ?= /usr/lib/wasm32-wasi
-WASI_BIN     = $(OUT)/wasm32-wasi/bin/idealpc.wasm
-# WASI has no signals, mmap, or process ids; wasi-libc ships emulated shims.
-# -nodefaultlibs stops clang pulling the wasm32 compiler-rt archive (absent in
-# this layout; idealpc provides the one 128-bit-multiply builtin libc needs).
-WASI_DEFS    = -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL \
-               -D_WASI_EMULATED_GETPID \
-               -DVEDIT_NO_TERM -DVEDIT_NO_ART -DVEDIT_NO_TOOLS -DVEDIT_NO_MAIL
-WASI_LIBS    = -lc -lwasi-emulated-mman -lwasi-emulated-signal \
-               -lwasi-emulated-getpid
-
-wasm: $(WASI_BIN)
-
-$(WASI_BIN): $(SRC) $(HDR) $(VERSION_H) | $(OUT)/wasm32-wasi/bin
-	$(WASI_CC) --target=wasm32-wasi $(WASI_INC) -std=gnu11 -Wall -Wextra \
-	    -O2 $(VERSION_INC) $(WASI_DEFS) -nodefaultlibs -L$(WASI_LIBDIR) \
-	    $(SRC) $(WASI_LIBS) -o $@
-
-$(OUT)/wasm32-wasi/bin:
-	mkdir -p $@
-
-# Browser build: idealpc compiled with emscripten and wired to an xterm.js
-# terminal, editing a file in an in-memory filesystem (MEMFS). ASYNCIFY lets
-# the blocking editor loop yield to the browser event loop while it waits for a
-# key, so no worker or SharedArrayBuffer (and no COOP/COEP headers) are needed.
-# Needs the emscripten SDK on PATH (`emcc`); `make web` then serve web/ with
-# any static file server (for example `npx serve web`) and open the page it
-# prints. Build artifacts land in web/ beside the committed page and are
-# git-ignored.
-EMCC        ?= emcc
-WEB_SAMPLE  ?= web/sample.txt
-WEB_DEFS     = -DVEDIT_NO_TERM -DVEDIT_NO_ART -DVEDIT_NO_TOOLS -DVEDIT_NO_MAIL
-WEB_EMFLAGS  = -sASYNCIFY -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 \
-               -sEXPORTED_RUNTIME_METHODS=callMain,FS
-
-web: web/idealpc.js
-
-web/idealpc.js: $(SRC) $(HDR) web/index.html $(WEB_SAMPLE) $(VERSION_H)
-	$(EMCC) -std=gnu11 -O2 $(VERSION_INC) $(WEB_DEFS) $(WEB_EMFLAGS) \
-	    --embed-file $(WEB_SAMPLE)@/note.txt \
-	    $(SRC) -o $@
-
-# Refresh the vendored header from a guterm checkout and stamp its commit.
-guterm-sync:
-	cp $(GUTERM_DIR)/guterm.h guterm.h
-	sed -i "1a\\/* vendored from guterm $$(git -C $(GUTERM_DIR) describe --always --dirty) */" guterm.h
-
-# Unit and integration tests, run through the vendored taptest driver.
-$(TESTDIR)/taptest: $(TESTDIR)/taptest.c $(TESTDIR)/taptest_selftest.c \
-    $(TESTDIR)/taptest.h
-	$(CC) $(TESTCFLAGS) -o $@ $(TESTDIR)/taptest.c \
-	    $(TESTDIR)/taptest_selftest.c
-
-$(TESTDIR)/test_%: $(TESTDIR)/test_%.c $(TESTDIR)/testmain.c $(TESTDIR)/test.h \
-    $(TESTDIR)/memio.h $(SRC) $(HDR)
-	$(CC) $(TESTCFLAGS) -o $@ $(TESTDIR)/test_$*.c $(TESTDIR)/testmain.c \
-	    $(LDFLAGS)
-
-# Explicit rule (overrides the pattern above) so the terminal tests get the
-# VEDIT_TERM/VEDIT_TEST flags.
-$(TERMTESTBIN): $(TESTDIR)/test_term.c $(TESTDIR)/testmain.c $(TESTDIR)/test.h \
-    $(TESTDIR)/memio.h $(SRC) $(HDR)
-	$(CC) $(TERMTESTCFLAGS) -o $@ $(TESTDIR)/test_term.c $(TESTDIR)/testmain.c \
-	    $(LDFLAGS)
-
-$(TERMFAULTBIN): $(TESTDIR)/test_termfault.c $(TESTDIR)/testmain.c \
-    $(TESTDIR)/test.h $(TESTDIR)/memio.h $(SRC) $(HDR)
-	$(CC) $(TERMTESTCFLAGS) -o $@ $(TESTDIR)/test_termfault.c \
-	    $(TESTDIR)/testmain.c $(TERMFAULTLDFLAGS) $(LDFLAGS)
-
-# The tests never read a config file, but point the lookup at an empty
-# directory anyway so a developer's own settings can never leak in.
-# TAPFLAGS passes options to the driver: -v lists every check, so a failing
-# one is named in a CI log.
-TAPFLAGS ?=
-test: $(TESTDIR)/taptest $(TESTBINS) $(TERMTESTBIN) $(TERMFAULTBIN)
-	XDG_CONFIG_HOME=$(abspath $(TESTDIR))/no-config VEDIT_CONFIG= \
-	    $(TESTDIR)/taptest $(TAPFLAGS) --self-test --exe $(TESTBINS) \
-	    $(TERMTESTBIN) $(TERMFAULTBIN)
-
-# Build and run the torture/fuzz suite.
-$(TESTDIR)/torturet: $(TESTDIR)/torture.c $(SRC) $(HDR)
-	$(CC) $(TESTCFLAGS) $(TORTURE_CFLAGS) -o $@ $(TESTDIR)/torture.c $(LDFLAGS)
-
-torture: $(TESTDIR)/torturet
-	$(TESTDIR)/torturet $(TORTURE_ROUNDS)
-
-# Unit, render, and torture suites under AddressSanitizer (with leak
-# detection). The tests exit non-zero on failure; the sanitizer aborts on a
-# memory fault or leak.
-asan:
-	$(CC) $(SANCFLAGS) -fsanitize=address $(TESTDIR)/test_unit.c \
-	    $(TESTDIR)/testmain.c -o $(TESTDIR)/test_unit-asan
-	$(CC) $(SANCFLAGS) -fsanitize=address $(TESTDIR)/test_render.c \
-	    $(TESTDIR)/testmain.c -o $(TESTDIR)/test_render-asan
-	$(CC) $(SANCFLAGS) -fsanitize=address $(TORTURE_CFLAGS) \
-	    $(TESTDIR)/torture.c -o $(TESTDIR)/torture-asan
-	$(TESTDIR)/test_unit-asan
-	$(TESTDIR)/test_render-asan
-	$(TESTDIR)/torture-asan $(TORTURE_ROUNDS)
-
-# The same suites under UndefinedBehaviorSanitizer, aborting on any UB.
-ubsan:
-	$(CC) $(SANCFLAGS) -fsanitize=undefined -fno-sanitize-recover=all \
-	    $(TESTDIR)/test_unit.c $(TESTDIR)/testmain.c \
-	    -o $(TESTDIR)/test_unit-ubsan
-	$(CC) $(SANCFLAGS) -fsanitize=undefined -fno-sanitize-recover=all \
-	    $(TESTDIR)/test_render.c $(TESTDIR)/testmain.c \
-	    -o $(TESTDIR)/test_render-ubsan
-	$(CC) $(SANCFLAGS) -fsanitize=undefined -fno-sanitize-recover=all \
-	    $(TORTURE_CFLAGS) $(TESTDIR)/torture.c -o $(TESTDIR)/torture-ubsan
-	$(TESTDIR)/test_unit-ubsan
-	$(TESTDIR)/test_render-ubsan
-	$(TESTDIR)/torture-ubsan $(TORTURE_ROUNDS)
-
-# Line coverage of the editor from the unit tests, written inside tests/ so the
-# coverage artifacts stay out of the top level. Informational, not gated.
-cov:
-	cd $(TESTDIR) && $(CC) -std=gnu11 -O0 -g --coverage test_unit.c \
-	    testmain.c -o test_unit-cov && ./test_unit-cov >/dev/null && \
-	    gcov test_unit-cov-test_unit.gcda >/dev/null 2>&1 || true
-	@echo "see $(TESTDIR)/idealpc.c.gcov for per-line counts"
-
-# Line coverage of the terminal-buffer code: the union of the terminal tests
-# and the allocation-failure tests, both built with the feature on. The gate
-# for making VEDIT_TERM the default is >90% of the terminal block covered. The
-# block runs from the "Terminal buffers" banner to its closing VEDIT_TERM
-# #endif, found in the source so the bounds track edits. Informational.
-cov-term:
-	@cd $(TESTDIR) && \
-	$(CC) $(TERMTESTCFLAGS) -O0 --coverage test_term.c testmain.c \
-	    -o test_term-cov && ./test_term-cov >/dev/null && \
-	    gcov test_term-cov-test_term.gcda >/dev/null 2>&1 && \
-	    mv idealpc.c.gcov idealpc.c.gcov.term && \
-	$(CC) $(TERMTESTCFLAGS) -O0 --coverage test_termfault.c testmain.c \
-	    $(TERMFAULTLDFLAGS) -o test_termfault-cov && \
-	    ./test_termfault-cov >/dev/null && \
-	    gcov test_termfault-cov-test_termfault.gcda >/dev/null 2>&1 && \
-	    mv idealpc.c.gcov idealpc.c.gcov.fault && \
-	lo=`grep -n '^ \* Terminal buffers$' ../idealpc.c | head -1 | cut -d: -f1` && \
-	hi=`awk -v lo=$$lo 'NR>lo && /#endif \/\* VEDIT_TERM/{print NR; exit}' \
-	    ../idealpc.c` && \
-	awk -v lo=$$lo -v hi=$$hi 'function load(f){ \
-	    while((getline l<f)>0){n=split(l,a,":");c=a[1];ln=a[2]+0; \
-	    gsub(/ /,"",c);if(c=="-"||ln==0)continue;e[ln]=1; \
-	    if(c!="#####"&&c!="====="&&c+0>0)v[ln]=1}close(f)} \
-	    BEGIN{load("idealpc.c.gcov.term");load("idealpc.c.gcov.fault"); \
-	    for(ln=lo;ln<=hi;ln++)if(e[ln]){t++;if(v[ln])c++}; \
-	    printf "terminal block (lines %d-%d): %d/%d = %.1f%% covered\n", \
-	    lo,hi,c,t,t?100.0*c/t:0}'
-	@echo "per-line counts: $(TESTDIR)/idealpc.c.gcov.term and .fault"
-
-# Regenerate the README screenshots (docs/shot-*.png) from the built binary.
-# Needs Xvfb, xterm, xdotool, and ImageMagick's import on PATH.
-screenshots: all
-	docs/screenshots.sh ./$(PROG)
-
 clean:
 	rm -rf $(OUT)
-	rm -f $(PROG) $(GPROG) $(TESTDIR)/taptest $(TESTBINS) $(TERMTESTBIN) \
-	    $(TERMFAULTBIN) $(TESTDIR)/test_termfault-cov \
-	    $(TESTDIR)/torturet \
-	    $(TESTDIR)/test_unit-asan $(TESTDIR)/test_render-asan \
-	    $(TESTDIR)/torture-asan $(TESTDIR)/test_unit-ubsan \
-	    $(TESTDIR)/test_render-ubsan $(TESTDIR)/torture-ubsan \
-	    $(TESTDIR)/test_unit-cov $(TESTDIR)/test_term-cov \
-	    $(TESTDIR)/*.gcno $(TESTDIR)/*.gcda $(TESTDIR)/*.gcov \
-	    $(TESTDIR)/idealpc.c.gcov.term $(TESTDIR)/idealpc.c.gcov.fault
 
 install: $(BIN)
 	mkdir -p $(DESTDIR)$(BINDIR)
 	install -m 0755 $(BIN) $(DESTDIR)$(BINDIR)/$(PROG)
-	mkdir -p $(DESTDIR)$(MANDIR)/man1
-	install -m 0644 man/idealpc.1 $(DESTDIR)$(MANDIR)/man1/idealpc.1
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(PROG)
-	rm -f $(DESTDIR)$(MANDIR)/man1/idealpc.1
 
 # Verify version.mk and the git tag agree before cutting a release: the tag
 # v$(IDEALPC_VER) exists, sits at HEAD, and the tree is clean.

@@ -1,0 +1,103 @@
+# idealpc.conf - sample configuration
+#
+# Copy to ~/.config/idealpc/idealpc.conf (or $XDG_CONFIG_HOME/idealpc/, or a
+# directory under $XDG_CONFIG_DIRS, e.g. /etc/xdg/idealpc/). idealpc loads it at
+# startup; any command-line option overrides the matching setting here.
+#
+# Format: gitconfig-style. "[section]" headers, "key = value" lines, and '#' or
+# ';' comments. Surrounding whitespace is ignored.
+
+[bios]
+# A flat BIOS image:
+#rom = /path/to/bios.bin
+# or a split even/odd 27256 pair:
+#even = /path/to/bios-even.bin
+#odd  = /path/to/bios-odd.bin
+
+[floppy]
+#a = /path/to/drive-a.img
+#b = /path/to/drive-b.img
+# Geometry is inferred from the image size, covering the IBM standard formats
+# plus the extended FDFORMAT and DMF layouts (up to 21 sectors per track, 82
+# cylinders; DMF 1.68M is 80/2/21). Override it for an image whose size does
+# not identify it, as a named format, cylinders/heads/sectors, or auto (the
+# default, infer from size). Named formats (cylinders/heads/sectors):
+#   160k  = 40/1/8     320k  = 40/2/8     720k  = 80/2/9     1.44m = 80/2/18
+#   180k  = 40/1/9     360k  = 40/2/9     800k  = 80/2/10    1.48m = 82/2/18
+#   200k  = 40/1/10    400k  = 40/2/10    820k  = 82/2/10    1.6m  = 80/2/20
+#   205k  = 41/1/10    410k  = 41/2/10    1.2m  = 80/2/15    1.64m = 82/2/20
+#   dmf   = 80/2/21 (alias for 1.68m)     1.68m = 80/2/21    2.88m = 80/2/36
+#   1.72m = 82/2/21
+#a-geom = dmf
+#b-geom = 80/2/21
+
+[disk]
+#c = /path/to/hda.img
+#d = /path/to/hdb.img
+
+[video]
+# adapter: cga, mda, or hercules (default hercules)
+#adapter = cga
+# phosphor for the monochrome adapters: amber, green, or white (default amber)
+#phosphor = green
+
+[memory]
+# extended memory above 1 MB, in KB (for XMS)
+#ext = 2048
+
+[parallel]
+# append LPT1 printer output to a host file
+#printer = /path/to/printer.out
+# LPT1 DAC audio: covox, disney, or none (default none)
+#audio = covox
+
+[adlib]
+# install an AdLib OPL2 FM synthesiser at 388h/389h (default off)
+#enable = on
+
+[soundblaster]
+# install a Sound Blaster at 220h (IRQ7, DMA1, DSP 2.01, 8-bit mono) with its
+# own OPL2. Set BLASTER=A220 I7 D1 T3 in the guest. Default off.
+#enable = on
+
+[cmos]
+# persist CMOS settings and the clock to a file
+#file = /path/to/cmos.bin
+
+[hostfs]
+# share a host directory through the redirector
+#dir = /path/to/share
+
+[serial]
+# COM1 and COM2 host backends. Specs:
+#   mouse                 Microsoft serial mouse (COM1 default)
+#   null                  discard transmit, no receive
+#   loop                  transmit is echoed back to receive
+#   file:PATH[,rx=PATH]   append transmit to PATH, read receive from rx
+#   pipe:PATH[,swap][,lines]  bidirectional over named FIFOs PATH.in /
+#                         PATH.out; default reads .in and writes .out (server),
+#                         swap reverses them (client) so two emulators sharing
+#                         one path cross over directly with no external bridge.
+#                         lines adds a second FIFO pair PATH.ctl.in / .ctl.out
+#                         carrying the RS-232 handshake lines out of band, so
+#                         Interlnk and LapLink serial work between two instances
+#   tty:DEV[,baud=N]      a real host serial device (e.g. /dev/ttyUSB0)
+#   tcp:[HOST:]PORT[,listen]  raw byte stream over TCP; ,listen is the server
+#                         end (binds localhost if no host), else it connects.
+#                         Either side may start first. Interops with another
+#                         idealpc tcp port and DOSBox-X nullmodem (transparent).
+#com1 = mouse
+#com2 = file:/path/to/com2.log
+# A null-modem between two idealpc instances over one pipe path:
+#   instance A:  com2 = pipe:/tmp/link
+#   instance B:  com2 = pipe:/tmp/link,swap
+# Add ,lines to both ends for a cable that also carries the handshake lines:
+#   instance A:  com2 = pipe:/tmp/link,lines
+#   instance B:  com2 = pipe:/tmp/link,swap,lines
+# Or over TCP (e.g. across machines):
+#   instance A:  com2 = tcp:5700,listen
+#   instance B:  com2 = tcp:192.168.1.10:5700
+
+[debug]
+# runtime debug flags (same characters as --debug=)
+#flags =

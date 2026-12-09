@@ -1,11 +1,11 @@
-/* cpu286.h - Intel 80286 CPU emulation for lilpc */
+/* cpu286.h - Intel 80286 CPU emulation for idealpc */
 #ifndef CPU286_H
 #define CPU286_H
 
 #include <stdint.h>
 #include <stdbool.h>
 
-struct lilpc;
+struct idealpc;
 
 /* flag bits */
 #define FLAG_CF		0x0001
@@ -85,7 +85,7 @@ typedef struct cpu286 {
 
 void cpu286_init(cpu286_t *cpu);
 void cpu286_reset(cpu286_t *cpu);
-int cpu286_step(struct lilpc *pc);	/* returns cycles consumed */
-void cpu286_interrupt(struct lilpc *pc, int num);
+int cpu286_step(struct idealpc *pc);	/* returns cycles consumed */
+void cpu286_interrupt(struct idealpc *pc, int num);
 
 #endif

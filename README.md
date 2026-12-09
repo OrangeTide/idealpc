@@ -12,6 +12,17 @@ This project emulates a 286 AT clone. It attempts to be compatible with the IBM
 This project needs and IBM 5170 compatible BIOS.
 The Quadtel BIOS is nice.
 
+## Graphics
+
+Display output is drawn with SDL3. The end goal is to emulate an
+[ATI EGA Wonder 800](https://www.dosdays.co.uk/topics/Manufacturers/ati/ati_ega_wonder_800.php),
+not just a Hercules card. The Wonder 800 is a superset that also speaks CGA,
+MDA, and Hercules, so the plan is to reach it incrementally.
+
+The first compatible display is the Hercules Graphics Card (HGC): monochrome
+720x348 graphics and 80x25 text. It is a small, self-contained starting point
+on the way to the EGA Wonder 800. See [ROADMAP.md](ROADMAP.md) for the plan.
+
 ## References
 
 * [minuszerodegrees.net](https://www.minuszerodegrees.net/bios/bios.htm)

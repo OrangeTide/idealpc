@@ -1,2 +1,5 @@
-/bios
+/bios/*
+!/bios/ideal/
+/disks
 /_out
+/tools/setupdrv
