@@ -42,7 +42,7 @@ VERSION_INC = -include $(VERSION_H)
 SDL_CFLAGS = $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL_LIBS   = $(shell pkg-config --libs sdl3 2>/dev/null)
 
-.PHONY: all clean install uninstall release-check demohdd bios test sbdostest rtcdostest vrfydostest hltdostest egaromdostest biostest bmovetest pmswtest optromtest posttest kbdtest setuptest errtest dosboottest conformance egarom demos FORCE
+.PHONY: all clean install uninstall release-check demohdd bios test sbdostest rtcdostest vrfydostest hltdostest egaromdostest biostest bmovetest pmswtest optromtest posttest kbdtest setuptest errtest dosboottest strfaulttest conformance egarom demos FORCE
 
 all: $(BIN)
 
@@ -63,6 +63,7 @@ TEST_EGASHOT = $(OUT)/egashot
 TEST_ATI     = $(OUT)/atitest
 TEST_HGC     = $(OUT)/hgctest
 TEST_CGA     = $(OUT)/cgatest
+TEST_STRFLT  = $(OUT)/strfault
 EGAROM       = $(OUT)/egawonder.rom
 ROMSUM       = $(OUT)/romsum
 SETUPDRV     = $(OUT)/setupdrv
@@ -72,7 +73,7 @@ FONTBIN14    = $(OUT)/font8x14.bin
 
 test: $(TEST_LOADALL) $(TEST_OPL2) $(TEST_SB) $(TEST_UART) $(TEST_FDC) \
       $(TEST_CMOS) $(TEST_KBC) $(TEST_DMA) $(TEST_PIT) $(TEST_LPT) $(TEST_EGA) \
-      $(TEST_EGASHOT) $(TEST_ATI) $(TEST_HGC) $(TEST_CGA) \
+      $(TEST_EGASHOT) $(TEST_ATI) $(TEST_HGC) $(TEST_CGA) $(TEST_STRFLT) \
       sbdostest rtcdostest vrfydostest hltdostest egaromdostest biostest \
       bmovetest pmswtest optromtest posttest kbdtest setuptest errtest \
       dosboottest
@@ -91,6 +92,7 @@ test: $(TEST_LOADALL) $(TEST_OPL2) $(TEST_SB) $(TEST_UART) $(TEST_FDC) \
 	$(TEST_ATI)
 	$(TEST_HGC)
 	$(TEST_CGA)
+	$(TEST_STRFLT)
 
 # DOS-level probes boot a real FreeDOS on idealpc's own clean-room BIOS (the
 # flat $(IDEALBIOS), passed with --bios) and check a result on the 0xE9 channel.
@@ -228,6 +230,14 @@ $(TEST_HGC): tests/hgctest.c hgc.c hgc.h vout.h font8x8.h | $(OUT)
 
 $(TEST_CGA): tests/cgatest.c cga.c cga.h vout.h font8x8.h | $(OUT)
 	$(CC) $(CFLAGS) -I. -o $@ tests/cgatest.c cga.c
+
+# String-op segment-fault restart test. Links the core against a flat memory
+# bus with its own stubs, like loadall; no bus, chipset, or SDL.
+$(TEST_STRFLT): tests/strfault.c cpu286.c cpu286.h idealpc.h bus.h | $(OUT)
+	$(CC) $(CFLAGS) -I. -o $@ tests/strfault.c cpu286.c
+
+strfaulttest: $(TEST_STRFLT)
+	$(TEST_STRFLT)
 
 # Clean-room EGA option ROM. Built on request (needs nasm), not part of `all`.
 # romsum zeroes the 8-bit option-ROM checksum so the BIOS C000 scan accepts it.
