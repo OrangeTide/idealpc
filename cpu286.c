@@ -257,38 +257,39 @@ static inline void write_mem16(idealpc_t *pc, int seg, uint16_t off, uint16_t v)
 }
 
 /*
- * String-element access. The index register is advanced before the access, so
- * a segment-limit fault leaves it already advanced, as the 286 does (the
- * instruction is not restarted, so the pointer keeps its new value).
+ * String-element access. The index register advances only after the access
+ * succeeds, so a segment-limit fault leaves it unchanged and the element can be
+ * retried when the step loop restarts the instruction. The REP count is
+ * likewise decremented only after the whole element completes. MOVS and CMPS
+ * touch two operands per element and must commit both pointers together, so
+ * they do not use these single-operand helpers.
  */
 static inline uint8_t str_read8(idealpc_t *pc, int seg, uint16_t *idx, int dir)
 {
-	uint16_t off = *idx;
+	uint8_t v = read_mem8(pc, seg, *idx);
 	*idx += dir;
-	return read_mem8(pc, seg, off);
+	return v;
 }
 
 static inline uint16_t str_read16(idealpc_t *pc, int seg, uint16_t *idx, int dir)
 {
-	uint16_t off = *idx;
+	uint16_t v = read_mem16(pc, seg, *idx);
 	*idx += dir;
-	return read_mem16(pc, seg, off);
+	return v;
 }
 
 static inline void str_write8(idealpc_t *pc, int seg, uint16_t *idx, int dir,
 			      uint8_t v)
 {
-	uint16_t off = *idx;
+	write_mem8(pc, seg, *idx, v);
 	*idx += dir;
-	write_mem8(pc, seg, off, v);
 }
 
 static inline void str_write16(idealpc_t *pc, int seg, uint16_t *idx, int dir,
 			       uint16_t v)
 {
-	uint16_t off = *idx;
+	write_mem16(pc, seg, *idx, v);
 	*idx += dir;
-	write_mem16(pc, seg, off, v);
 }
 
 /* ================================================================
@@ -2096,10 +2097,37 @@ static int handle_0f(idealpc_t *pc)
 int cpu286_step(idealpc_t *pc)
 {
 	cpu286_t *cpu = &pc->cpu;
-	/* volatile: live across the setjmp used for restartable segment faults */
+	/* volatile: live across the setjmp used for restartable faults */
 	volatile int cycles = 0;
 
-	/* check for pending hardware interrupt */
+	/* Remember where this instruction starts. A fault (divide error, BOUND,
+	 * #NM, invalid opcode, a segment-limit violation) restores IP to this
+	 * point before vectoring, so the pushed return address is the faulting
+	 * (or, for a hardware interrupt, the interrupted) instruction's own. */
+	cpu->prev_ip = cpu->ip;
+	cpu->prev_cs = cpu->seg[SEG_CS].sel;
+
+	/*
+	 * Arm faults before anything that can raise one, the pending-interrupt
+	 * delivery below included. A faulting access unwinds here with longjmp,
+	 * and IP is restored to the start of this instruction before vectoring.
+	 * Delivering the interrupt inside this armed window is what keeps a fault
+	 * during that delivery on this live frame instead of the previous step's
+	 * frame, which has already returned. Each instruction stays restartable by
+	 * committing the registers that address memory (a string op's SI/DI and
+	 * its REP count) only after the access that uses them succeeds, so a fault
+	 * leaves no half-updated state for the restart to trip over.
+	 */
+	if (setjmp(g_fault_env)) {
+		g_fault_armed = false;
+		cpu->ip = cpu->prev_ip;
+		cpu286_interrupt(pc, g_fault_vec);
+		cpu->cycles += 23;
+		return 23;
+	}
+	g_fault_armed = true;
+
+	/* Pending hardware interrupt (delivered here so it also wakes HLT). */
 	if (cpu->irq_pending && (cpu->flags & FLAG_IF)) {
 		int vec = pic_acknowledge(pc);
 		if (vec >= 0) {
@@ -2110,32 +2138,11 @@ int cpu286_step(idealpc_t *pc)
 	}
 
 	if (cpu->halted) {
-		cycles = 1;
+		g_fault_armed = false;
+		cycles = cycles ? cycles : 1;
 		cpu->cycles += cycles;
 		return cycles;
 	}
-
-	/* Remember where this instruction starts. A fault (divide error, BOUND,
-	 * #NM, invalid opcode) pushes the faulting instruction's address, so it
-	 * restores IP to this point before vectoring. */
-	cpu->prev_ip = cpu->ip;
-	cpu->prev_cs = cpu->seg[SEG_CS].sel;
-
-	/*
-	 * Arm segment-limit faults. A faulting data access unwinds here with
-	 * longjmp. The 286 does not fully restart the instruction: any register
-	 * it already updated keeps its new value (a string op leaves its index
-	 * advanced), so no state is rolled back. Only IP is set to the faulting
-	 * instruction before vectoring, so the pushed return address is its own.
-	 */
-	if (setjmp(g_fault_env)) {
-		g_fault_armed = false;
-		cpu->ip = cpu->prev_ip;
-		cpu286_interrupt(pc, g_fault_vec);
-		cpu->cycles += 23;
-		return 23;
-	}
-	g_fault_armed = true;
 
 	/* instruction trace */
 	if (pc->debug & DBG_CPU) {
@@ -2514,9 +2521,9 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				uint8_t val = bus_io_read8(pc, cpu->dx);
 				str_write8(pc, SEG_ES, &cpu->di, dir, val);
+				cpu->cx--;
 				cycles += 4;
 			}
 		} else {
@@ -2531,9 +2538,9 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				uint16_t val = bus_io_read16(pc, cpu->dx);
 				str_write16(pc, SEG_ES, &cpu->di, dir, val);
+				cpu->cx--;
 				cycles += 4;
 			}
 		} else {
@@ -2549,9 +2556,9 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				uint8_t val = str_read8(pc, sseg, &cpu->si, dir);
 				bus_io_write8(pc, cpu->dx, val);
+				cpu->cx--;
 				cycles += 4;
 			}
 		} else {
@@ -2567,9 +2574,9 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				uint16_t val = str_read16(pc, sseg, &cpu->si, dir);
 				bus_io_write16(pc, cpu->dx, val);
+				cpu->cx--;
 				cycles += 4;
 			}
 		} else {
@@ -2819,19 +2826,24 @@ int cpu286_step(idealpc_t *pc)
 	case 0xA4: { /* MOVSB */
 		int sseg = eff_seg(cpu, SEG_DS);
 		int dir = (cpu->flags & FLAG_DF) ? -1 : 1;
+		/* Read then write at the current offsets; advance SI/DI and the
+		 * REP count only once both halves succeed, so a fault leaves the
+		 * element to be retried on restart. */
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				/* cx is decremented before the access, so a fault
-				 * mid-string leaves it already counted down */
+				uint8_t v = read_mem8(pc, sseg, cpu->si);
+				write_mem8(pc, SEG_ES, cpu->di, v);
+				cpu->si += dir;
+				cpu->di += dir;
 				cpu->cx--;
-				uint8_t v = str_read8(pc, sseg, &cpu->si, dir);
-				str_write8(pc, SEG_ES, &cpu->di, dir, v);
 				cycles += 4;
 			}
 		} else {
-			uint8_t v = str_read8(pc, sseg, &cpu->si, dir);
-			str_write8(pc, SEG_ES, &cpu->di, dir, v);
+			uint8_t v = read_mem8(pc, sseg, cpu->si);
+			write_mem8(pc, SEG_ES, cpu->di, v);
+			cpu->si += dir;
+			cpu->di += dir;
 			cycles += 5;
 		}
 		break;
@@ -2842,14 +2854,18 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
+				uint16_t v = read_mem16(pc, sseg, cpu->si);
+				write_mem16(pc, SEG_ES, cpu->di, v);
+				cpu->si += dir;
+				cpu->di += dir;
 				cpu->cx--;
-				uint16_t v = str_read16(pc, sseg, &cpu->si, dir);
-				str_write16(pc, SEG_ES, &cpu->di, dir, v);
 				cycles += 4;
 			}
 		} else {
-			uint16_t v = str_read16(pc, sseg, &cpu->si, dir);
-			str_write16(pc, SEG_ES, &cpu->di, dir, v);
+			uint16_t v = read_mem16(pc, sseg, cpu->si);
+			write_mem16(pc, SEG_ES, cpu->di, v);
+			cpu->si += dir;
+			cpu->di += dir;
 			cycles += 5;
 		}
 		break;
@@ -2857,25 +2873,31 @@ int cpu286_step(idealpc_t *pc)
 	case 0xA6: { /* CMPSB */
 		int sseg = eff_seg(cpu, SEG_DS);
 		int dir = (cpu->flags & FLAG_DF) ? -1 : 1;
+		/* Read both operands (the 286 reads the destination ES:DI first),
+		 * then advance SI/DI and the REP count, so a fault on either read
+		 * leaves the element to be retried on restart. */
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
-				/* the 286 reads the destination (ES:DI) first */
-				uint8_t b = str_read8(pc, SEG_ES, &cpu->di, dir);
-				uint8_t a = str_read8(pc, sseg, &cpu->si, dir);
+				uint8_t b = read_mem8(pc, SEG_ES, cpu->di);
+				uint8_t a = read_mem8(pc, sseg, cpu->si);
 				uint16_t r = (uint16_t)a - b;
 				flags_sub8(cpu, a, b, r);
+				cpu->si += dir;
+				cpu->di += dir;
+				cpu->cx--;
 				cycles += 9;
 				/* REPZ: stop if ZF=0; REPNZ: stop if ZF=1 */
 				if (cpu->rep_mode == 1 && !(cpu->flags & FLAG_ZF)) break;
 				if (cpu->rep_mode == 2 && (cpu->flags & FLAG_ZF)) break;
 			}
 		} else {
-			uint8_t b = str_read8(pc, SEG_ES, &cpu->di, dir);
-			uint8_t a = str_read8(pc, sseg, &cpu->si, dir);
+			uint8_t b = read_mem8(pc, SEG_ES, cpu->di);
+			uint8_t a = read_mem8(pc, sseg, cpu->si);
 			uint16_t r = (uint16_t)a - b;
 			flags_sub8(cpu, a, b, r);
+			cpu->si += dir;
+			cpu->di += dir;
 			cycles += 8;
 		}
 		break;
@@ -2886,21 +2908,24 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
-				/* the 286 reads the destination (ES:DI) first */
-				uint16_t b = str_read16(pc, SEG_ES, &cpu->di, dir);
-				uint16_t a = str_read16(pc, sseg, &cpu->si, dir);
+				uint16_t b = read_mem16(pc, SEG_ES, cpu->di);
+				uint16_t a = read_mem16(pc, sseg, cpu->si);
 				uint32_t r = (uint32_t)a - b;
 				flags_sub16(cpu, a, b, r);
+				cpu->si += dir;
+				cpu->di += dir;
+				cpu->cx--;
 				cycles += 9;
 				if (cpu->rep_mode == 1 && !(cpu->flags & FLAG_ZF)) break;
 				if (cpu->rep_mode == 2 && (cpu->flags & FLAG_ZF)) break;
 			}
 		} else {
-			uint16_t b = str_read16(pc, SEG_ES, &cpu->di, dir);
-			uint16_t a = str_read16(pc, sseg, &cpu->si, dir);
+			uint16_t b = read_mem16(pc, SEG_ES, cpu->di);
+			uint16_t a = read_mem16(pc, sseg, cpu->si);
 			uint32_t r = (uint32_t)a - b;
 			flags_sub16(cpu, a, b, r);
+			cpu->si += dir;
+			cpu->di += dir;
 			cycles += 8;
 		}
 		break;
@@ -2926,8 +2951,8 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 4;
 			while (cpu->cx) {
-				cpu->cx--;
 				str_write8(pc, SEG_ES, &cpu->di, dir, cpu->al);
+				cpu->cx--;
 				cycles += 3;
 			}
 		} else {
@@ -2941,8 +2966,8 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 4;
 			while (cpu->cx) {
-				cpu->cx--;
 				str_write16(pc, SEG_ES, &cpu->di, dir, cpu->ax);
+				cpu->cx--;
 				cycles += 3;
 			}
 		} else {
@@ -2959,8 +2984,8 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				cpu->al = str_read8(pc, sseg, &cpu->si, dir);
+				cpu->cx--;
 				cycles += 4;
 			}
 		} else {
@@ -2975,8 +3000,8 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				cpu->ax = str_read16(pc, sseg, &cpu->si, dir);
+				cpu->cx--;
 				cycles += 4;
 			}
 		} else {
@@ -2992,10 +3017,10 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				uint8_t b = str_read8(pc, SEG_ES, &cpu->di, dir);
 				uint16_t r = (uint16_t)cpu->al - b;
 				flags_sub8(cpu, cpu->al, b, r);
+				cpu->cx--;
 				cycles += 8;
 				if (cpu->rep_mode == 1 && !(cpu->flags & FLAG_ZF)) break;
 				if (cpu->rep_mode == 2 && (cpu->flags & FLAG_ZF)) break;
@@ -3013,10 +3038,10 @@ int cpu286_step(idealpc_t *pc)
 		if (cpu->rep_mode) {
 			cycles += 5;
 			while (cpu->cx) {
-				cpu->cx--;
 				uint16_t b = str_read16(pc, SEG_ES, &cpu->di, dir);
 				uint32_t r = (uint32_t)cpu->ax - b;
 				flags_sub16(cpu, cpu->ax, b, r);
+				cpu->cx--;
 				cycles += 8;
 				if (cpu->rep_mode == 1 && !(cpu->flags & FLAG_ZF)) break;
 				if (cpu->rep_mode == 2 && (cpu->flags & FLAG_ZF)) break;
